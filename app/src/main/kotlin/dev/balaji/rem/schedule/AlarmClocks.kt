@@ -17,7 +17,7 @@ import java.time.Instant
  * the extras. Setting a ring for an id replaces the entry that id had.
  *
  * The watchdog entry of a live ring is one more alarm clock entry with its own identity,
- * and so is the entry of each snoozed ring.
+ * and so are the entry of each snoozed ring and the catch-up entry of each overdue one.
  */
 internal class AlarmClocks(private val context: Context) : RingWatchdog, SnoozeAlarms {
     private val alarmManager = context.getSystemService(AlarmManager::class.java)
@@ -30,6 +30,12 @@ internal class AlarmClocks(private val context: Context) : RingWatchdog, SnoozeA
 
     /** Does nothing when the id has no entry. */
     fun cancel(alarmId: Long) = cancelEntry(AlarmBroadcast.fireIntent(context, identity(alarmId)))
+
+    /** Sets the entry that rings an overdue [ring] again at [at]. Call only when [canSchedule] is true. */
+    fun setCatchUp(ring: ScheduledRing, at: Instant) =
+        setEntry(AlarmBroadcast.catchUpIntent(context, ring), at, showIntent(ring.alarmId))
+
+    fun cancelCatchUp(alarmId: Long) = cancelEntry(AlarmBroadcast.catchUpIntent(context, identity(alarmId)))
 
     override fun arm(ring: ScheduledRing, at: Instant): Boolean {
         if (!canSchedule()) return false

@@ -34,12 +34,10 @@ class AlarmReceiver : BroadcastReceiver() {
 
         launchWork(container.applicationScope) {
             // The fired record goes in before the reschedule. Without it an alarm that rang
-            // early would be planned again for its deadline. A ring that did not start is
-            // only recorded once its deadline has passed, so a lost early ring is planned
-            // again at the deadline. A late ring comes after its deadline, so a lost one is
-            // recorded and the ring controller reports it as missed.
-            val fired = ringing || ring.deadline <= container.clock.instant()
-            if (fired && ring.alarmId != AlarmBroadcast.TEST_ALARM_ID) {
+            // early would be planned again for its deadline. A ring that did not start is not
+            // recorded, so the reschedule plans it at its deadline, or catches it up when
+            // the deadline has passed.
+            if (ringing && ring.alarmId != AlarmBroadcast.TEST_ALARM_ID) {
                 try {
                     container.ringStateStore.markFired(ring.alarmId, ring.deadline)
                 } catch (e: CancellationException) {

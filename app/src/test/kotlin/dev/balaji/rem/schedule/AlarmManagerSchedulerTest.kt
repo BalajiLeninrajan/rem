@@ -10,7 +10,9 @@ import dev.balaji.rem.core.DeadlineReason
 import dev.balaji.rem.core.RepeatDays
 import dev.balaji.rem.core.ScheduledRing
 import dev.balaji.rem.core.WakeExplanation
+import dev.balaji.rem.data.AlarmRepository
 import dev.balaji.rem.data.RingingRecord
+import dev.balaji.rem.data.SettingsRepository
 import dev.balaji.rem.data.SleepSessionRepository
 import dev.balaji.rem.data.fake.InMemoryAlarmRepository
 import dev.balaji.rem.data.fake.InMemoryRingStateStore
@@ -28,6 +30,7 @@ import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.ZoneId
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -269,7 +272,7 @@ class AlarmManagerSchedulerTest {
     }
 
     @Test
-    fun `a deadline under a minute old is kept for a later check and reported then`() = runTest {
+    fun `an overdue ring is kept for a later check and reported once it is 30 minutes late`() = runTest {
         val scheduler = scheduler()
         val id = alarms.upsert(sevenDaily)
         runCurrent()
@@ -281,7 +284,7 @@ class AlarmManagerSchedulerTest {
         assertTrue(notifier.missed.isEmpty())
         assertTrue(ScheduledRing(id, deadline, deadline) in ringState.scheduled())
 
-        clock.now = at("2026-01-15T07:02")
+        clock.now = at("2026-01-15T07:31")
         scheduler.rescheduleAll()
         confirmMissed()
 
@@ -633,6 +636,131 @@ class AlarmManagerSchedulerTest {
         assertEquals(listOf(id), ringState.scheduled().map { it.alarmId })
     }
 
+    /** What the device finds when it starts at [now] with [alarm] scheduled for 07:00 and never fired. */
+    private suspend fun overdueAt(now: String, alarm: Alarm): ScheduledRing {
+        val deadline = at("2026-01-15T07:00")
+        val ring = ScheduledRing(alarms.upsert(alarm), deadline, deadline)
+        ringState.setScheduled(listOf(ring))
+        clock.now = at(now)
+        return ring
+    }
+
+    @Test
+    fun `an alarm that was due while the device restarted rings a few seconds later`() = runTest {
+        val ring = overdueAt("2026-01-15T07:03", sevenDaily)
+
+        scheduler()
+        confirmMissed()
+
+        val tomorrow = at("2026-01-16T07:00")
+        assertEquals(setOf(ring, ScheduledRing(ring.alarmId, tomorrow, tomorrow)), alarmClocks().toSet())
+        assertEquals(clock.now.plusSeconds(5).toEpochMilli(), alarmManager.nextAlarmClock.triggerTime)
+        assertTrue(notifier.missed.isEmpty())
+    }
+
+    @Test
+    fun `an overdue one-shot alarm stays on and only its overdue ring is set`() = runTest {
+        val ring = overdueAt("2026-01-15T07:03", sevenOnce)
+
+        scheduler()
+        confirmMissed()
+
+        assertEquals(listOf(ring), alarmClocks())
+        assertEquals(true, alarms.get(ring.alarmId)?.enabled)
+    }
+
+    @Test
+    fun `the catch-up entry goes once the ring has fired or its alarm is switched off`() = runTest {
+        val ring = overdueAt("2026-01-15T07:03", sevenDaily)
+        val other = alarms.upsert(sevenOnce)
+        val seven = at("2026-01-15T07:00")
+        ringState.setScheduled(listOf(ring, ScheduledRing(other, seven, seven)))
+        val scheduler = scheduler()
+        assertEquals(2, alarmClocks().count { it.deadline == seven })
+
+        ringState.markFired(ring.alarmId, ring.deadline)
+        alarms.setEnabled(other, false)
+        runCurrent()
+        scheduler.rescheduleAll()
+
+        assertEquals(0, alarmClocks().count { it.deadline == seven })
+    }
+
+    @Test
+    fun `an alarm that came due during another ring is set when that ring ends`() = runTest {
+        val ring = overdueAt("2026-01-15T07:03", sevenOnce)
+        val live = RingingRecord(alarmId = 99, startedAt = clock.now, ringAt = clock.now, deadline = clock.now)
+        ringState.setRinging(live)
+        scheduler()
+        confirmMissed()
+        assertTrue(alarmClocks().isEmpty())
+        assertTrue(ring in ringState.scheduled())
+
+        clock.now = at("2026-01-15T07:10")
+        ringState.clearRinging(live)
+        runCurrent()
+
+        assertEquals(listOf(ring), alarmClocks())
+        assertTrue(notifier.missed.isEmpty())
+    }
+
+    @Test
+    fun `a catch-up that never leads to a ring is retried a limited number of times, then reported`() = runTest {
+        val ring = overdueAt("2026-01-15T07:01", sevenOnce)
+        val scheduler = scheduler()
+
+        repeat(9) {
+            clock.now = clock.now.plusSeconds(31)
+            scheduler.rescheduleAll()
+            assertEquals(listOf(ring), alarmClocks())
+        }
+        assertTrue(notifier.missed.isEmpty())
+        clock.now = clock.now.plusSeconds(31)
+        scheduler.rescheduleAll()
+        confirmMissed()
+
+        assertEquals(listOf(MissedReason.NOT_FIRED), notifier.missed.map { it.reason })
+        assertEquals(false, alarms.get(ring.alarmId)?.enabled)
+    }
+
+    @Test
+    fun `alarms that cannot be read are read again without a new trigger`() = runTest {
+        val id = alarms.upsert(sevenDaily)
+        var failures = 1
+        val flaky = object : AlarmRepository by alarms {
+            override suspend fun all(): List<Alarm> {
+                if (failures-- > 0) throw IOException("disk")
+                return this@AlarmManagerSchedulerTest.alarms.all()
+            }
+        }
+        AlarmManagerScheduler(context, flaky, sessions, settings, ringState, notifier, clock, backgroundScope)
+        runCurrent()
+        assertTrue(alarmClocks().isEmpty())
+
+        advanceTimeBy(31_000)
+
+        assertEquals(listOf(id), alarmClocks().map { it.alarmId })
+    }
+
+    @Test
+    fun `a store that fails while it is watched does not end the watching`() = runTest {
+        var failures = 1
+        val flaky = object : SettingsRepository by settings {
+            override val settings = flow {
+                if (failures-- > 0) throw IOException("disk")
+                this@AlarmManagerSchedulerTest.settings.settings.collect { emit(it) }
+            }
+        }
+        AlarmManagerScheduler(context, alarms, sessions, flaky, ringState, notifier, clock, backgroundScope)
+        runCurrent()
+        advanceTimeBy(31_000)
+
+        val id = alarms.upsert(sevenDaily)
+        runCurrent()
+
+        assertEquals(listOf(id), alarmClocks().map { it.alarmId })
+    }
+
     // Late option: a session at midnight has boundaries 01:45, 03:15, 04:45 and 06:15. No cycle
     // ends inside 06:00's early window, so 06:15 is offered and, once accepted, rings.
     private val sixDaily = Alarm(time = LocalTime.of(6, 0), label = "gym", repeatDays = RepeatDays.EVERY_DAY)
@@ -770,7 +898,7 @@ class AlarmManagerSchedulerTest {
     }
 
     @Test
-    fun `a late ring that never fires is reported at its ring time, not at its deadline`() = runTest {
+    fun `a late ring that never fires is reported 30 minutes after its ring time, not its deadline`() = runTest {
         val scheduler = scheduler()
         val id = acceptedLate(sixOnce)
 
@@ -779,7 +907,7 @@ class AlarmManagerSchedulerTest {
         confirmMissed()
         assertTrue(notifier.missed.isEmpty())
 
-        clock.now = at("2026-01-15T06:20")
+        clock.now = at("2026-01-15T06:50")
         scheduler.rescheduleAll()
         confirmMissed()
 
