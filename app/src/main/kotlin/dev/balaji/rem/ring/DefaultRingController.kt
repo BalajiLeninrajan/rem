@@ -121,6 +121,10 @@ internal class DefaultRingController(
         @Volatile
         var spec: RingSpec? = null
 
+        /** Played while the alarm takes too long to load. Null when it loaded in time. */
+        @Volatile
+        var stopgap: RingSpec? = null
+
         /** When the quiet period ends, or null while the ring is loud. */
         @Volatile
         var quietUntil: Instant? = null
@@ -204,9 +208,8 @@ internal class DefaultRingController(
         val mine = claim(ring, Origin.FIRED)
         if (mine == null) {
             // The deadline broadcast of the alarm that is already ringing early.
-            if (live?.ring?.let { it.alarmId == ring.alarmId && sameInstant(it.deadline, ring.deadline) } == true) return true
-            scope.launch { attempt { reportSwallowed(ring) } }
-            return false
+            // Any other ring stays unfired, and the scheduler sets it again once this one has ended.
+            return live?.ring?.let { it.alarmId == ring.alarmId && sameInstant(it.deadline, ring.deadline) } == true
         }
         try {
             launcher.start(ring)
@@ -493,18 +496,6 @@ internal class DefaultRingController(
         notifier.notifyMissed(MissedAlarm(record.alarmId, label, record.deadline, MissedReason.RING_INTERRUPTED))
     }
 
-    /**
-     * A ring that could not start because another one is live. With its deadline still
-     * ahead the receiver leaves it unfired and the reschedule plans the deadline. With
-     * the deadline passed it is over, so say so.
-     */
-    private suspend fun reportSwallowed(ring: ScheduledRing) {
-        if (ring.alarmId == AlarmBroadcast.TEST_ALARM_ID || ring.deadline > clock.instant()) return
-        val alarm = alarms.get(ring.alarmId)?.takeIf { it.enabled } ?: return
-        notifier.notifyMissed(MissedAlarm(alarm.id, alarm.label, ring.deadline, MissedReason.OTHER_ALARM_RINGING))
-        disableIfOneShot(ring.alarmId, ring.deadline)
-    }
-
     private fun claim(ring: ScheduledRing, origin: Origin): Live? {
         synchronized(lock) {
             if (live != null) return null
@@ -539,8 +530,14 @@ internal class DefaultRingController(
     }
 
     private suspend fun begin(mine: Live) {
+        scope.launch {
+            delay(LOAD_PATIENCE.toMillis())
+            playStopgap(mine)
+        }
         storeMutex.withLock {
             if (live !== mine) return
+            // Before the slow reads, so a process that dies during them does not take the ring with it.
+            armWatchdog(mine.ring, clock.instant().plus(WATCHDOG_LEAD))
             val spec = load(mine)
             if (spec == null) {
                 if (release(mine)) cleanUp(mine, Ending.CANCELLED)
@@ -580,6 +577,9 @@ internal class DefaultRingController(
         val id = mine.ring.alarmId
         val alarm = if (mine.isTest) null else loadOr(Alarm(id = id, time = LocalTime.MIDNIGHT)) { alarms.get(id) }
         if (!mine.isTest && mine.origin == Origin.FIRED && alarm?.enabled != true) return null
+        // The watchdog only resumes a ring that has a record, so the first one goes in before the
+        // other reads. Until the barcodes are known it asks for one.
+        if (mine.origin == Origin.FIRED) loadOr(Unit) { ringState.setRinging(mine.record()) }
         val registered = if (mine.isTest) emptyList() else loadBarcodes(id)
         mine.registered = registered.orEmpty()
         mine.recordedBarcodes = registered.orEmpty().map { it.key }
@@ -604,6 +604,30 @@ internal class DefaultRingController(
             snoozeMinutes = mine.snoozeMinutes,
             snoozesLeft = mine.snoozesLeft,
         )
+    }
+
+    /**
+     * Rings with the defaults of [Alarm] when slow storage keeps the real alarm waiting. The
+     * screens still show the ring as loading, so only the typed code ends it. [publish]
+     * replaces it.
+     */
+    private fun playStopgap(mine: Live) {
+        val sound = Alarm(id = mine.ring.alarmId, time = LocalTime.MIDNIGHT)
+        synchronized(lock) {
+            if (live !== mine || mine.spec != null) return
+            mine.stopgap = RingSpec(
+                alarmId = sound.id,
+                label = mine.label,
+                ringtoneUri = null,
+                vibrate = sound.vibrate,
+                minRingVolumePercent = sound.minRingVolumePercent,
+                volumeRampSeconds = sound.volumeRampSeconds,
+                headphonesOnly = RemSettings.DEFAULT.headphonesOnly,
+                speakerFallbackSeconds = RemSettings.DEFAULT.speakerFallbackSeconds,
+                startedAt = mine.startedAt,
+            )
+            publishState(mine)
+        }
     }
 
     /** The barcodes of [alarmId]. Null when they could not be read, even at the second try. */
@@ -632,7 +656,7 @@ internal class DefaultRingController(
      */
     private fun publishState(mine: Live) {
         publishStates()
-        mine.spec?.let { serviceCommand.value = RingCommand.Play(it, quiet = mine.quietUntil != null) }
+        (mine.spec ?: mine.stopgap)?.let { serviceCommand.value = RingCommand.Play(it, quiet = mine.quietUntil != null) }
     }
 
     /**
@@ -660,7 +684,8 @@ internal class DefaultRingController(
                 if (record != null) continueRecord(mine, record)
             }
         }
-        attempt { ringState.setRinging(mine.record()) }
+        // Bounded like the reads. The tone waits for this.
+        loadOr(Unit) { ringState.setRinging(mine.record()) }
         return true
     }
 
@@ -700,11 +725,14 @@ internal class DefaultRingController(
                 attempt { disableIfOneShot(ring.alarmId, ring.deadline) }
                 if (!mine.isTest) attempt { endSessionCovering(ring.deadline) }
             }
-            Ending.TIMED_OUT, Ending.INTERRUPTED -> {
-                val reason = if (ending == Ending.TIMED_OUT) MissedReason.RING_TIMED_OUT else MissedReason.RING_INTERRUPTED
+            Ending.TIMED_OUT -> {
                 attempt { settle(ring.alarmId, ring.deadline) }
-                attempt { notifier.notifyMissed(MissedAlarm(ring.alarmId, mine.label, ring.deadline, reason)) }
+                attempt { notifier.notifyMissed(MissedAlarm(ring.alarmId, mine.label, ring.deadline, MissedReason.RING_TIMED_OUT)) }
             }
+            // The service did not start. The occurrence stays owed and the scheduler tries again. Until
+            // that works the notification is the only thing the user can hear.
+            Ending.INTERRUPTED ->
+                attempt { notifier.notifyMissed(MissedAlarm(ring.alarmId, mine.label, ring.deadline, MissedReason.RING_INTERRUPTED)) }
             Ending.CANCELLED -> Unit
         }
         attempt { ringDueSnooze() }
@@ -816,6 +844,9 @@ internal class DefaultRingController(
 
     private companion object {
         val LOAD_TIMEOUT: Duration = Duration.ofSeconds(5)
+
+        /** How long a ring may stay silent while its alarm loads. */
+        val LOAD_PATIENCE: Duration = Duration.ofSeconds(3)
         val RESUME_GRACE: Duration = Duration.ofSeconds(2)
 
         /** How soon after a process start a ring that was cut off comes back. */

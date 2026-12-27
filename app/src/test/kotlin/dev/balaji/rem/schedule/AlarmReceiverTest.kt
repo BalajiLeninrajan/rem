@@ -61,27 +61,14 @@ class AlarmReceiverTest {
     }
 
     @Test
-    fun `a ring that did not start counts as fired once its deadline has passed`() = runTest {
+    fun `a ring that did not start is left unfired after its deadline too, so it is caught up`() = runTest {
         val container = app.useFakeContainer(backgroundScope)
         container.ringController.accepts = false
 
         AlarmReceiver().onReceive(app, AlarmBroadcast.fireIntent(app, ring))
         runCurrent()
 
-        assertEquals(listOf(mapOf(5L to deadline)), container.alarmScheduler.reschedules)
-    }
-
-    @Test
-    fun `a late ring that did not start counts as fired, as its deadline has passed`() = runTest {
-        val container = app.useFakeContainer(backgroundScope)
-        container.ringController.accepts = false
-        val passed = Instant.ofEpochMilli(System.currentTimeMillis()).minusSeconds(600)
-        val late = ScheduledRing(alarmId = 5, ringAt = passed.plusSeconds(900), deadline = passed)
-
-        AlarmReceiver().onReceive(app, AlarmBroadcast.fireIntent(app, late))
-        runCurrent()
-
-        assertEquals(listOf(mapOf(5L to passed)), container.alarmScheduler.reschedules)
+        assertEquals(listOf(emptyMap<Long, Instant>()), container.alarmScheduler.reschedules)
     }
 
     @Test

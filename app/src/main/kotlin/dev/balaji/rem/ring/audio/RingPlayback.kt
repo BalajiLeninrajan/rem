@@ -105,7 +105,7 @@ internal class RingPlayback(private val context: Context, val spec: RingSpec) {
         scope.cancel()
         guarded(TAG, "routing") { router.stop() }
         player.release()
-        vibration.stop()
+        guarded(TAG, "vibration") { vibration.stop() }
         volumeFloor.restore()
         guarded(TAG, "audio focus") { audioManager.abandonAudioFocusRequest(focusRequest) }
     }

@@ -8,6 +8,7 @@ import dev.balaji.rem.core.RingLimits
 import dev.balaji.rem.core.ScannedCode
 import dev.balaji.rem.core.ScheduledRing
 import dev.balaji.rem.data.BarcodeRepository
+import dev.balaji.rem.data.RingStateStore
 import dev.balaji.rem.data.RingingRecord
 import dev.balaji.rem.data.fake.InMemoryAlarmRepository
 import dev.balaji.rem.data.fake.InMemoryBarcodeRepository
@@ -22,6 +23,8 @@ import java.time.Instant
 import java.time.LocalTime
 import java.time.ZoneOffset
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -70,8 +73,19 @@ class DefaultRingControllerTest {
 
     /** Barcode reads that throw before reads work again. */
     private var failingBarcodeReads = 0
+
+    /** How long each barcode read takes. */
+    private var barcodeReadMillis = 0L
+    private var recordWritesHang = false
+    private val recordStore = object : RingStateStore by ringState {
+        override suspend fun setRinging(record: RingingRecord) {
+            if (recordWritesHang) awaitCancellation()
+            ringState.setRinging(record)
+        }
+    }
     private val barcodeSource = object : BarcodeRepository by barcodes {
         override suspend fun all(alarmId: Long): List<Barcode> {
+            delay(barcodeReadMillis)
             if (failingBarcodeReads-- > 0) throw IOException("disk")
             return this@DefaultRingControllerTest.barcodes.all(alarmId)
         }
@@ -114,7 +128,7 @@ class DefaultRingControllerTest {
         barcodes = barcodeSource,
         sessions = sessions,
         settings = settings,
-        ringState = ringState,
+        ringState = recordStore,
         notifier = notifier,
         launcher = { ring ->
             if (serviceStartFails) throw IllegalStateException("start not allowed")
@@ -418,7 +432,7 @@ class DefaultRingControllerTest {
     }
 
     @Test
-    fun `a second alarm whose deadline has passed is reported as missed and disabled if it is one-shot`() = runTest {
+    fun `a second alarm whose deadline has passed gets no ring but stays owed`() = runTest {
         val first = oneShot("First")
         val second = oneShot("Second")
         val controller = ringing(first)
@@ -429,9 +443,8 @@ class DefaultRingControllerTest {
 
         assertEquals(first, (controller.state.value as RingingState.Ringing).alarmId)
         assertEquals(listOf(ringFor(first)), serviceStarts)
-        assertEquals(listOf(MissedAlarm(second, "Second", deadline, MissedReason.OTHER_ALARM_RINGING)), missed)
-        assertEquals(false, alarms.get(second)?.enabled)
-        assertEquals(true, alarms.get(first)?.enabled)
+        assertTrue(missed.isEmpty())
+        assertEquals(true, alarms.get(second)?.enabled)
     }
 
     @Test
@@ -518,7 +531,7 @@ class DefaultRingControllerTest {
     }
 
     @Test
-    fun `a ring at the deadline whose service cannot start ends the one-shot alarm`() = runTest {
+    fun `a ring at the deadline whose service cannot start stays owed`() = runTest {
         val id = oneShot()
         serviceStartFails = true
         clock.now = deadline
@@ -528,7 +541,42 @@ class DefaultRingControllerTest {
         runCurrent()
 
         assertEquals(MissedReason.RING_INTERRUPTED, missed.single().reason)
-        assertEquals(false, alarms.get(id)?.enabled)
+        assertEquals(true, alarms.get(id)?.enabled)
+        assertEquals(1, reschedules)
+    }
+
+    @Test
+    fun `slow storage delays the alarm's own sound but not the ring`() = runTest {
+        val id = oneShot()
+        barcodeReadMillis = 4_000
+        val controller = ringing(id)
+        assertEquals(RingCommand.Wait, controller.command.value)
+        // A process death from here on is covered.
+        assertEquals(id, ringState.currentRinging()?.alarmId)
+        assertEquals(id, watchdogEntry?.first?.alarmId)
+
+        advanceTimeBy(3_001)
+        val stopgap = (controller.command.value as RingCommand.Play).spec
+        assertTrue(stopgap.requiresBarcode)
+        assertEquals(0, stopgap.snoozesLeft)
+        controller.startQuietPeriod()
+        assertTrue(controller.isQuiet)
+
+        advanceTimeBy(1_000)
+        val loaded = (controller.command.value as RingCommand.Play).spec
+        assertEquals("Work", loaded.label)
+        assertFalse(loaded.requiresBarcode)
+    }
+
+    @Test
+    fun `a ring record that never finishes writing does not keep the alarm silent`() = runTest {
+        val id = oneShot()
+        recordWritesHang = true
+        val controller = ringing(id)
+
+        advanceTimeBy(20_000)
+
+        assertEquals("Work", (controller.command.value as RingCommand.Play).spec.label)
     }
 
     @Test
@@ -986,7 +1034,7 @@ class DefaultRingControllerTest {
     }
 
     @Test
-    fun `a late ring that comes due during another ring is reported as missed`() = runTest {
+    fun `a late ring that comes due during another ring stays owed`() = runTest {
         val first = oneShot("First")
         val second = oneShot("Second")
         val controller = ringing(first)
@@ -996,12 +1044,12 @@ class DefaultRingControllerTest {
         runCurrent()
 
         assertEquals(first, (controller.state.value as RingingState.Ringing).alarmId)
-        assertEquals(listOf(MissedAlarm(second, "Second", deadline, MissedReason.OTHER_ALARM_RINGING)), missed)
-        assertEquals(false, alarms.get(second)?.enabled)
+        assertTrue(missed.isEmpty())
+        assertEquals(true, alarms.get(second)?.enabled)
     }
 
     @Test
-    fun `a late ring whose service cannot start ends the one-shot alarm`() = runTest {
+    fun `a late ring whose service cannot start is reported and stays owed`() = runTest {
         val id = oneShot()
         val late = lateRingFor(id)
         serviceStartFails = true
@@ -1011,8 +1059,7 @@ class DefaultRingControllerTest {
         runCurrent()
 
         assertEquals(MissedReason.RING_INTERRUPTED, missed.single().reason)
-        assertEquals(false, alarms.get(id)?.enabled)
-        assertEquals(mapOf(id to deadline), ringState.lastFired())
+        assertEquals(true, alarms.get(id)?.enabled)
     }
 
     @Test

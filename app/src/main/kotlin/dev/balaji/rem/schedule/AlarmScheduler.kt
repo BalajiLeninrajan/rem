@@ -19,13 +19,16 @@ interface AlarmScheduler {
     /**
      * Idempotent and safe to call from anywhere, concurrently. In order it:
      * 1. ends a sleep session that is no longer active (older than 16 hours),
-     * 2. reports rings that should have fired and did not, through `AlarmNotifier.notifyMissed`
+     * 2. sets a catch-up entry for a ring that should have fired up to 30 minutes ago and did
+     *    not, and reports the ones it cannot catch up through `AlarmNotifier.notifyMissed`
      *    (see `checkMissed` in :core). A ring is reported by the run a few seconds after
      *    the one that first saw it overdue, which this class starts itself,
      * 3. computes the plan with `planSchedule`. A late ring whose deadline has passed stays
      *    planned until it fires or its time passes,
      * 4. sets one `setAlarmClock` alarm per planned ring and cancels the ones no longer planned,
      * 5. persists the scheduled rings and publishes [plan].
+     *
+     * It throws when the alarms cannot be read or set, and then runs again by itself later.
      *
      * The implementation also observes the alarm, session and settings repositories and
      * reschedules by itself when they change. Code that writes to those repositories does

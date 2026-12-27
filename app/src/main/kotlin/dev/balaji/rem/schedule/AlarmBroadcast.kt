@@ -40,6 +40,14 @@ object AlarmBroadcast {
             .setData(alarmUri(ring.alarmId))
             .putScheduledRing(ring)
 
+    /**
+     * The intent of the catch-up entry of an overdue ring. It fires like the alarm's own
+     * entry. Its data URI keeps its PendingIntent apart, so it never replaces the entry of
+     * the alarm's next occurrence.
+     */
+    fun catchUpIntent(context: Context, ring: ScheduledRing): Intent =
+        fireIntent(context, ring).setData(Uri.parse("rem://catch-up/${ring.alarmId}"))
+
     fun alarmUri(alarmId: Long): Uri = Uri.parse("rem://alarm/$alarmId")
 
     /**

@@ -12,8 +12,8 @@ import dev.balaji.rem.di.appContainer
  * changes, and the exact alarm permission being granted. Runs before the first unlock.
  *
  * It only reschedules. It never starts a ring: audio from a service started on the boot
- * path is suppressed, so an alarm that was due while the device was off is reported by the
- * reschedule as missed instead.
+ * path is suppressed. The reschedule sets an alarm that was due while the device was off to
+ * ring a few seconds later, or reports it as missed when it is more than 30 minutes late.
  */
 class RescheduleReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {

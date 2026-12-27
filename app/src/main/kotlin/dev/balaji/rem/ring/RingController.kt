@@ -108,14 +108,14 @@ interface RingController {
      * `onReceive`, on the main thread, so it must return quickly and must not suspend.
      * If the alarm no longer exists or is disabled the service stops without ringing.
      * A second alarm that fires during a ring does not restart anything and the current
-     * ring goes on. If the second alarm's deadline has passed, a missed-alarm notification
-     * is posted for it and it is disabled if it is one-shot. That always holds for a late
-     * ring (an accepted late option), which comes after its deadline.
+     * ring goes on. The scheduler sets the second alarm again once that ring has ended.
+     *
+     * When the alarm loads slowly it rings with default sounds after a few seconds.
      *
      * @return true when [ring] is ringing now, or was already. False when it got no ring:
-     *   another alarm is ringing or the service could not start. The receiver then records
-     *   the occurrence as fired only if its deadline has passed, so an early ring that was
-     *   lost this way is planned again at the deadline.
+     *   another alarm is ringing or the service could not start. The receiver then does
+     *   not record the occurrence as fired, so the scheduler plans it at its deadline, or
+     *   rings it late when the deadline has passed.
      */
     fun startRinging(ring: ScheduledRing): Boolean
 
