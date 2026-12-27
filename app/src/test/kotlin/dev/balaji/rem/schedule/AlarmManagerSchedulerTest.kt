@@ -730,7 +730,7 @@ class AlarmManagerSchedulerTest {
         val flaky = object : AlarmRepository by alarms {
             override suspend fun all(): List<Alarm> {
                 if (failures-- > 0) throw IOException("disk")
-                return alarms.all()
+                return this@AlarmManagerSchedulerTest.alarms.all()
             }
         }
         AlarmManagerScheduler(context, flaky, sessions, settings, ringState, notifier, clock, backgroundScope)
